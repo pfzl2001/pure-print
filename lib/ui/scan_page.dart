@@ -1,5 +1,8 @@
 // 扫描页:发现 eSCL 扫描仪 → 读取能力 → 设置参数 → 扫描 → 预览 / 保存 / 送去打印
 // 使用标准 eSCL(AirScan / Mopria)协议,不依赖任何厂商 SDK
+import 'dart:async';
+import 'dart:math';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -7,6 +10,7 @@ import '../ipp/ipp_client.dart';
 import '../print/print_service.dart';
 import '../scan/escl_client.dart';
 import '../scan/escl_discovery.dart';
+import '../scan/jpeg_to_pdf.dart';
 import '../scan/scan_files.dart';
 import 'print_settings_page.dart';
 
@@ -49,6 +53,13 @@ class _ScanPageState extends State<ScanPage> {
   bool _scanning = false;
   late final Future<void> _prefsReady;
 
+  // ---- 扫描进度(eSCL 不给总大小,下面是纯展示用的估算) ----
+  double _scanProgress = 0;
+  int _recvBytes = 0;
+  int _estBytes = 0;
+  DateTime? _scanStartedAt;
+  Timer? _progressTicker;
+
   @override
   void initState() {
     super.initState();
@@ -70,7 +81,12 @@ class _ScanPageState extends State<ScanPage> {
   Future<void> _loadPrefs() async {
     try {
       final p = await SharedPreferences.getInstance();
-      _params.resolution = p.getInt(_kPrefResolution) ?? _params.resolution;
+      // 旧版本可能存过 100 / 1200 dpi,现在界面只开放 200/300/600,直接忽略
+      final savedRes = p.getInt(_kPrefResolution);
+      if (savedRes != null &&
+          EsclCapabilities.preferredResolutions.contains(savedRes)) {
+        _params.resolution = savedRes;
+      }
       _params.colorMode = p.getString(_kPrefColorMode) ?? _params.colorMode;
       _params.documentFormat =
           p.getString(_kPrefFormat) ?? _params.documentFormat;
@@ -93,7 +109,7 @@ class _ScanPageState extends State<ScanPage> {
 
   Future<void> _resetSettings() async {
     setState(() {
-      _params.resolution = 200;
+      _params.resolution = 300;
       _params.colorMode = 'RGB24';
       _params.documentFormat = 'image/jpeg';
       _params.intent = 'TextAndGraphic';
@@ -110,8 +126,40 @@ class _ScanPageState extends State<ScanPage> {
     _addLog('正在取消扫描…');
   }
 
+  /// 预期耗时(秒),只用来驱动进度条的渐近曲线。
+  /// 本机型实测波动极大(同一页 12s~270s),所以这里不追求准,只求「一直在动」。
+  double get _expectedSeconds {
+    final r = _params.resolution;
+    return r >= 600 ? 120 : (r >= 300 ? 60 : 40);
+  }
+
+  void _startProgressTicker() {
+    _progressTicker?.cancel();
+    _progressTicker = Timer.periodic(const Duration(milliseconds: 400), (_) {
+      if (!mounted || !_scanning) return;
+      final startedAt = _scanStartedAt;
+      if (startedAt == null) return;
+      final sec = DateTime.now().difference(startedAt).inMilliseconds / 1000.0;
+      // 字节维度:已收 / 估算总量
+      final byBytes = _estBytes > 0 ? _recvBytes / _estBytes : 0.0;
+      // 时间维度:按预期耗时做渐近曲线——数据停了进度条也会继续缓慢爬升,
+      // 不会让用户以为界面卡死(真卡住由客户端的停滞检测在 120 秒时报错)。
+      final byTime = 0.9 * (1 - exp(-sec / _expectedSeconds));
+      final next = (byBytes > byTime ? byBytes : byTime).clamp(0.02, 0.95).toDouble();
+      setState(() => _scanProgress = next);
+    });
+  }
+
+  void _stopProgressTicker() {
+    _progressTicker?.cancel();
+    _progressTicker = null;
+  }
+
   @override
   void dispose() {
+    _stopProgressTicker();
+    // 页面在扫描途中被销毁时也要放开常亮标志,否则会一直亮着
+    unawaited(ScanFiles.keepScreenOn(false));
     _discovery.dispose();
     _log.dispose();
     _ipController.dispose();
@@ -130,8 +178,10 @@ class _ScanPageState extends State<ScanPage> {
   }
 
   void _syncParams(EsclCapabilities c) {
-    if (!c.resolutions.contains(_params.resolution)) {
-      _params.resolution = c.resolutions.first;
+    // 只认界面开放的档位(200/300/600),旧版本存过 100 或 1200 的会被纠正
+    final allowed = c.availableResolutions;
+    if (!allowed.contains(_params.resolution)) {
+      _params.resolution = allowed.contains(300) ? 300 : allowed.first;
     }
     if (!c.colorModes.contains(_params.colorMode)) {
       _params.colorMode = c.colorModes.first;
@@ -143,6 +193,14 @@ class _ScanPageState extends State<ScanPage> {
       _params.intent = c.intents.first;
     }
   }
+
+  /// 分辨率档位的显示文案,对齐官方 App 的「标准 (300dpi)」写法
+  static String _resolutionLabel(int dpi) => switch (dpi) {
+        200 => '快速 (200 dpi)',
+        300 => '标准 (300 dpi)',
+        600 => '高清 (600 dpi)',
+        _ => '$dpi dpi',
+      };
 
   Future<void> _select(EsclDevice d) async {
     if (_busy || _scanning) return;
@@ -216,17 +274,42 @@ class _ScanPageState extends State<ScanPage> {
       _scanning = true;
       _result = null;
       _savedPath = null;
+      _scanProgress = 0;
+      _recvBytes = 0;
+      _estBytes = 0;
+      _scanStartedAt = DateTime.now();
     });
+    _startProgressTicker();
+    // 高分辨率一页要几十秒到几分钟,息屏会让 WiFi 进省电、长连接被回收,
+    // 表现为「扫描仪停止发送数据」。扫描全程顶住屏幕常亮。
+    await ScanFiles.keepScreenOn(true);
     _log.value = <String>[];
     _addLog('扫描仪: ${dev.label}');
+    _addLog('已开启屏幕常亮,防止息屏断网');
     try {
-      final r = await _client.scan(
+      var r = await _client.scan(
         dev,
         _params,
         caps: _caps,
         onProgress: _addLog,
+        onBytes: (received, estimated) {
+          _recvBytes = received;
+          if (estimated > 0) _estBytes = estimated;
+        },
       );
       if (!mounted) return;
+      // 用户选了 PDF 但扫描仪返回 JPEG(该机型 PDF 流卡死,已改走 JPEG):
+      // 在 App 本地封装成单页 PDF,结果仍是用户要的 PDF 文件。
+      if (_params.documentFormat == 'application/pdf' && r.isJpeg) {
+        _recvBytes = _estBytes; // 图像已收齐,让进度条推到接近满格
+        _addLog('正在本地封装 PDF...');
+        r = ScanResult(
+          bytes: await JpegToPdf.convert(r.bytes, width: r.width, height: r.height),
+          mimeType: 'application/pdf',
+          width: r.width,
+          height: r.height,
+        );
+      }
       final path = await ScanFiles.save(r);
       if (!mounted) return;
       setState(() {
@@ -239,7 +322,15 @@ class _ScanPageState extends State<ScanPage> {
       final msg = e.toString();
       _addLog(msg.contains('扫描已取消') ? '已取消扫描' : '❌ 扫描失败: $e');
     } finally {
-      if (mounted) setState(() => _scanning = false);
+      _stopProgressTicker();
+      // 无论成功、失败还是取消,都要放开常亮
+      await ScanFiles.keepScreenOn(false);
+      if (mounted) {
+        setState(() {
+          _scanning = false;
+          _scanProgress = 0;
+        });
+      }
     }
   }
 
@@ -376,7 +467,8 @@ class _ScanPageState extends State<ScanPage> {
 
   Widget _buildSettings() {
     final c = _caps;
-    final resolutions = c?.resolutions ?? const [100, 200, 300, 600, 1200];
+    final resolutions =
+        c?.availableResolutions ?? EsclCapabilities.preferredResolutions;
     final modes = c?.colorModes ?? const ['RGB24', 'Grayscale8', 'BlackAndWhite1'];
     final formats = c?.documentFormats ?? const ['image/jpeg', 'application/pdf'];
     final intents = c?.intents ??
@@ -404,9 +496,9 @@ class _ScanPageState extends State<ScanPage> {
             label: '分辨率',
             value: _params.resolution,
             items: resolutions,
-            text: (v) => '$v dpi',
+            text: _resolutionLabel,
             onChanged: (v) {
-              setState(() => _params.resolution = v ?? 200);
+              setState(() => _params.resolution = v ?? 300);
               _savePrefs();
             },
           ),
@@ -454,6 +546,71 @@ class _ScanPageState extends State<ScanPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// 扫描进度卡片。eSCL 的 NextDocument 不返回总大小,所以进度条是估算的:
+  /// 已收字节 / 按像素数估算的总量,再与按耗时的渐近曲线取大值,
+  /// 让进度条既有「实际在收数据」的反馈,又不会长时间一动不动。
+  Widget _buildScanProgress() {
+    if (!_scanning) return const SizedBox.shrink();
+    final sec = _scanStartedAt == null
+        ? 0
+        : DateTime.now().difference(_scanStartedAt!).inSeconds;
+    final recv = _recvBytes >= 1024
+        ? '${(_recvBytes / 1024).toStringAsFixed(0)} KB'
+        : '$_recvBytes B';
+    final est = _estBytes > 0
+        ? ' / 预计 ~${(_estBytes / 1024).toStringAsFixed(0)} KB'
+        : '';
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 8),
+                const Text(
+                  '正在接收图像',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+                ),
+                const Spacer(),
+                Text(
+                  '${(_scanProgress * 100).toStringAsFixed(0)}%',
+                  style: const TextStyle(
+                      fontSize: 13, fontWeight: FontWeight.bold),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: _scanProgress,
+                minHeight: 6,
+                backgroundColor: Colors.grey[300],
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '已接收 $recv$est · 已用 $sec 秒',
+              style: TextStyle(fontSize: 11, color: Colors.grey[700]),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              '扫描期间保持屏幕常亮,避免息屏导致断网;超过 2 分钟无新数据会自动报错',
+              style: TextStyle(fontSize: 11, color: Colors.grey[600]),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -569,6 +726,7 @@ class _ScanPageState extends State<ScanPage> {
                 label: Text(_scanning ? '取消扫描' : '开始扫描'),
               ),
             ),
+            _buildScanProgress(),
             _buildResult(),
             _buildLog(),
           ],

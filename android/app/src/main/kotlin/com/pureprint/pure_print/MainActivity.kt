@@ -10,6 +10,7 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.provider.OpenableColumns
+import android.view.WindowManager
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -80,6 +81,17 @@ class MainActivity : FlutterActivity() {
                     call.argument<String>("mime"),
                     result
                 )
+                // 扫描期间顶住屏幕常亮:高分辨率一页要几十秒到几分钟,
+                // 中途息屏会进 Doze / App Standby,WiFi 射频省电、长连接被切断,
+                // 表现为「扫描仪停止发送数据」。这里只加窗口标志,不申请任何权限。
+                "keepScreenOn" -> {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    result.success(true)
+                }
+                "allowScreenOff" -> {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }

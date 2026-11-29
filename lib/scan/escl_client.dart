@@ -104,6 +104,20 @@ class EsclCapabilities {
   bool get supportsPdf => documentFormats.contains('application/pdf');
   bool get supportsJpeg => documentFormats.contains('image/jpeg');
 
+  /// 界面上开放的分辨率档位。
+  ///
+  /// 设备能力集里通常还有 100 和 1200 dpi(L3350 是 100/200/300/600/1200),
+  /// 但厂商官方 App(Epson Smart Panel 的扫描设置)只给 200/300/600 三档:
+  /// 100 dpi 扫文字明显发虚,1200 dpi 单页输出可达十余 MB、在流式传输下
+  /// 几乎必然中断。这里按「设备支持 ∩ 推荐档位」取交集。
+  static const List<int> preferredResolutions = [200, 300, 600];
+
+  /// 实际可选的档位;设备一档都不支持时退回它自己报的能力列表。
+  List<int> get availableResolutions {
+    final hit = preferredResolutions.where(resolutions.contains).toList();
+    return hit.isEmpty ? resolutions : hit;
+  }
+
   static String colorLabel(String mode) => switch (mode) {
         'RGB24' => '彩色',
         'Grayscale8' => '灰度',
@@ -121,7 +135,8 @@ class EsclCapabilities {
 
 /// 一次扫描的参数
 class ScanParams {
-  int resolution = 200;
+  // 默认对齐厂商官方 App 的「标准 (300dpi)」
+  int resolution = 300;
   String colorMode = 'RGB24';
   String documentFormat = 'image/jpeg';
   String intent = 'TextAndGraphic';
@@ -283,6 +298,29 @@ class EsclClient {
                     : 300,
       );
 
+  /// 粗略估算一次扫描的输出字节数,**只用于画进度条**,不参与任何正确性判断。
+  ///
+  /// 基于 L3350 实测:灰度 A4@200dpi ≈ 395 KB(0.102 B/px)、彩色 A4@100dpi
+  /// ≈ 125 KB(0.130 B/px)、灰度 A4@100dpi ≈ 117 KB(0.122 B/px)。
+  /// 取 0.115 B/px 折中:彩色略低估、灰度略高估,调用方再把结果夹在
+  /// 5%–95% 区间,所以不会出现「已经 100% 却还在收数据」的观感。
+  static int estimateDocumentBytes(int width, int height) =>
+      (width * height * 0.115).round();
+
+  /// 数据停滞判定时长 —— 这才是「卡住」的真正判据。
+  ///
+  /// L3350 的 NextDocument 是「挤」出来的:实测一次 200dpi 灰度分别在
+  /// 65s / 85s / 178s / 263s 才各吐一批数据,相邻两批间隔最长约 93 秒。
+  /// 因此阈值必须宽于这个间隔,否则会把正常的慢速扫描误判成中断。
+  /// 取 120 秒:比原来 300 秒的兜底超时快 2.5 倍报错,又不误伤已知节奏。
+  Duration _stallTimeout(ScanParams p) => Duration(
+        seconds: p.resolution >= 600
+            ? 240
+            : p.resolution >= 300
+                ? 150
+                : 120,
+      );
+
   int _indexOf(List<int> b, List<int> pat, int from) {
     for (var i = from; i + pat.length <= b.length; i++) {
       var ok = true;
@@ -307,6 +345,7 @@ class EsclClient {
     Uri uri,
     String format, {
     required Duration totalTimeout,
+    required Duration stallTimeout,
     void Function(int received)? onChunk,
   }) async {
     final Socket socket;
@@ -421,10 +460,13 @@ class EsclClient {
 
     final done = Completer<Uint8List>();
     Timer? timer;
+    Timer? stall;
     StreamSubscription<List<int>>? sub;
+
     void finish([Object? error]) {
       if (done.isCompleted) return;
       timer?.cancel();
+      stall?.cancel();
       sub?.cancel();
       socket.destroy();
       if (_cancelRequested) {
@@ -435,16 +477,38 @@ class EsclClient {
         final b = doc.toBytes();
         if (b.isEmpty) {
           done.completeError(EsclException('扫描图像为空'));
+        } else if (!_documentComplete(b, format) && contentLength < 0) {
+          // 没有 Content-Length 的流式响应必须靠结束标记收尾。
+          // 这里是旧版的真实隐患:打印机提前关连接时,半张图会被当成功存下来。
+          done.completeError(EsclException(
+              '扫描数据不完整:只收到 ${(b.length / 1024).toStringAsFixed(0)} KB,'
+              '未见文件结束标记(可能被截断,已丢弃)'));
         } else {
           done.complete(b);
         }
       }
     }
 
+    /// 每收到一批数据就重新计时:超过 stallTimeout 没有任何新字节,
+    /// 说明扫描仪真的停了(不是慢),立即报错并释放 socket,
+    /// 免得像旧版那样干等到 300 秒兜底超时才失败。
+    void armStall() {
+      stall?.cancel();
+      stall = Timer(stallTimeout, () {
+        final got = doc.length;
+        finish(EsclException(got == 0
+            ? '扫描仪 ${stallTimeout.inSeconds} 秒内没有返回任何图像数据,'
+                '连接已中断(请检查打印机面板是否有报错,必要时断电重启)'
+            : '扫描数据中断:收到 ${(got / 1024).toStringAsFixed(0)} KB 后,'
+                '已连续 ${stallTimeout.inSeconds} 秒没有新数据(图像不完整,已丢弃)'));
+      });
+    }
+
     sub = socket.listen(
       (d) {
         if (done.isCompleted) return;
         raw.addAll(d);
+        armStall();
         try {
           if (parse()) finish();
         } catch (e) {
@@ -457,6 +521,7 @@ class EsclClient {
       onDone: () => finish(),
       cancelOnError: true,
     );
+    armStall();
     timer = Timer(totalTimeout, () {
       finish(TimeoutException('扫描超时', totalTimeout));
     });
@@ -466,19 +531,52 @@ class EsclClient {
       throw EsclException('扫描超时 (GET ${uri.path})');
     } finally {
       timer.cancel();
+      stall?.cancel();
       if (identical(_activeSocket, socket)) _activeSocket = null;
       socket.destroy();
     }
   }
 
-  /// 清理打印机侧任务。DELETE 在本机型上可能要 8–10 秒,给足余量并重试一次,
-  /// 否则残留 job 会让下次创建任务返回 503。
+  /// 清理打印机侧任务。DELETE 在本机型上可能要 8–10 秒,给足余量并重试,
+  /// 否则残留 job 会让下次创建任务返回 503 或导致 NextDocument 卡死。
   Future<void> _deleteJob(Uri job) async {
-    for (var i = 0; i < 2; i++) {
+    for (var i = 0; i < 3; i++) {
       try {
-        await _send('DELETE', job, timeout: const Duration(seconds: 30));
+        await _send('DELETE', job, timeout: const Duration(seconds: 25));
         return;
       } catch (_) {}
+    }
+  }
+
+  /// 扫描前清理 ScannerStatus 中残留的 Aborted/旧任务(实测 L3350 在超时后
+  /// 会留下 ImagesCompleted=0 的 job,不清理会让后续扫描卡在 128 KB 处)。
+  Future<void> _cleanupStaleJobs(EsclDevice dev, {void Function(String)? onProgress}) async {
+    try {
+      final r = await _send('GET', dev.uri('ScannerStatus'));
+      if (r.status != 200) return;
+      final doc = XmlDocument.parse(utf8.decode(r.body, allowMalformed: true));
+      final uris = _many(doc, 'JobUri');
+      if (uris.isEmpty) return;
+      var cleaned = 0;
+      for (final u in uris) {
+        final parsed = Uri.tryParse(u);
+        if (parsed == null) continue;
+        final target = parsed.hasScheme
+            ? parsed
+            : Uri(
+                scheme: dev.tls ? 'https' : 'http',
+                host: dev.host,
+                port: dev.port,
+                path: u,
+              );
+        await _deleteJob(target);
+        cleaned++;
+      }
+      if (cleaned > 0) {
+        onProgress?.call('已清理 $cleaned 个残留扫描任务');
+      }
+    } catch (_) {
+      // 清理失败不影响扫描主流程
     }
   }
 
@@ -568,14 +666,28 @@ class EsclClient {
   }
 
   /// 生成 eSCL ScanSettings XML(已按 L3350 实机验证)
-  String buildSettings(EsclCapabilities c, ScanParams p) {
+  ///
+  /// [formatOverride] 用于把「PDF 文档」请求改写为 image/jpeg:
+  /// 部分机型(实测 L3350)的 PDF 输出流会在 ~128 KB 处卡死,
+  /// 改请求 JPEG 后由上层 JpegToPdf 本地封装成 PDF。
+  String buildSettings(
+    EsclCapabilities c,
+    ScanParams p, {
+    String? formatOverride,
+  }) {
     // A4 = 210×297mm = 8.2677×11.6929 inch
     final w = (p.width ?? (8.2677 * p.resolution).round())
         .clamp(c.minWidth, c.maxWidth);
     final h = (p.height ?? (11.6929 * p.resolution).round())
         .clamp(c.minHeight, c.maxHeight);
-    final compression = p.compressionFactor
-        .clamp(c.compressionMin, c.compressionMax);
+    // 注意:不要下发 scan:CompressionFactor。
+    // 实测 EPSON L3350 的 eSCL 服务端在 ScanSettings 里带 CompressionFactor 时
+    // 会直接挂死 —— POST /ScanJobs 不返回(>40s),任务停在
+    // JobState=Processing 且 ImagesCompleted=0,随后整机进入 Processing,
+    // 后续所有 POST 一律 503 + RETRY-AFTER。去掉该元素后同样的
+    // 100dpi/灰度/JPEG 请求立刻恢复正常(117375 B 完整 JPEG)。
+    // 其设备默认值本就等于我们想要的值(CompressionFactorSupport Normal=2)。
+    final documentFormat = formatOverride ?? p.documentFormat;
     return '<?xml version="1.0" encoding="UTF-8"?>'
         '<scan:ScanSettings '
         'xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" '
@@ -590,10 +702,9 @@ class EsclClient {
         '</pwg:ScanRegion></pwg:ScanRegions>'
         '<pwg:InputSource>Platen</pwg:InputSource>'
         '<pwg:ColorMode>${p.colorMode}</pwg:ColorMode>'
-        '<pwg:DocumentFormat>${p.documentFormat}</pwg:DocumentFormat>'
+        '<pwg:DocumentFormat>$documentFormat</pwg:DocumentFormat>'
         '<scan:XResolution>${p.resolution}</scan:XResolution>'
         '<scan:YResolution>${p.resolution}</scan:YResolution>'
-        '<scan:CompressionFactor>$compression</scan:CompressionFactor>'
         '</scan:ScanSettings>';
   }
 
@@ -603,6 +714,7 @@ class EsclClient {
     ScanParams p, {
     EsclCapabilities? caps,
     void Function(String)? onProgress,
+    void Function(int received, int estimated)? onBytes,
   }) async {
     EsclCapabilities c;
     EsclDevice dev;
@@ -616,9 +728,31 @@ class EsclClient {
       dev = probed.$2;
     }
 
-    final xml = buildSettings(c, p);
+    // 先清理上次超时/取消留下的残留 job,否则会卡在 ~128 KB 处
+    await _cleanupStaleJobs(dev, onProgress: onProgress);
+
+    // 扫描区域与输出大小的粗略估算(估算值只用于进度条)
+    final regionW = (p.width ?? (8.2677 * p.resolution).round())
+        .clamp(c.minWidth, c.maxWidth);
+    final regionH = (p.height ?? (11.6929 * p.resolution).round())
+        .clamp(c.minHeight, c.maxHeight);
+    final estimate = estimateDocumentBytes(regionW, regionH);
+
+    // PDF 输出在部分机型(实测 L3350)的 chunked 流会卡死,改请求 JPEG,
+    // 由上层 JpegToPdf 封装成 PDF;返回的 mimeType 反映实际取回的内容。
+    final wantsPdfWrap =
+        p.documentFormat == 'application/pdf' && c.supportsJpeg;
+    final wireFormat = wantsPdfWrap ? 'image/jpeg' : p.documentFormat;
+    final xml = buildSettings(
+      c,
+      p,
+      formatOverride: wantsPdfWrap ? 'image/jpeg' : null,
+    );
     onProgress?.call('创建扫描任务 (${p.resolution} dpi · '
         '${EsclCapabilities.colorLabel(p.colorMode)} · ${p.documentFormat})...');
+    if (wantsPdfWrap) {
+      onProgress?.call('该机型 PDF 流不稳定,已改用 JPEG 采集,稍后本地封装为 PDF');
+    }
     final created = await _send(
       'POST',
       dev.uri('ScanJobs'),
@@ -655,9 +789,11 @@ class EsclClient {
       var lastLogged = 0;
       final bytes = await _fetchDocument(
         next,
-        p.documentFormat,
+        wireFormat,
         totalTimeout: _scanTimeout(p),
+        stallTimeout: _stallTimeout(p),
         onChunk: (n) {
+          onBytes?.call(n, estimate);
           if (n - lastLogged >= 65536) {
             lastLogged = n;
             onProgress?.call('已接收 ${(n / 1024).toStringAsFixed(0)} KB…');
@@ -665,14 +801,13 @@ class EsclClient {
         },
       );
       if (bytes.isEmpty) throw EsclException('扫描图像为空');
+      onBytes?.call(bytes.length, bytes.length);
       onProgress?.call('已取回扫描结果 (${(bytes.length / 1024).toStringAsFixed(0)} KB)');
       return ScanResult(
         bytes: bytes,
-        mimeType: p.documentFormat,
-        width: (p.width ?? (8.2677 * p.resolution).round())
-            .clamp(c.minWidth, c.maxWidth),
-        height: (p.height ?? (11.6929 * p.resolution).round())
-            .clamp(c.minHeight, c.maxHeight),
+        mimeType: wireFormat,
+        width: regionW,
+        height: regionH,
       );
     } finally {
       // 无论成功失败都清理任务,避免打印机侧堆积 job(残留会导致下次 503)

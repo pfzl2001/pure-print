@@ -56,4 +56,19 @@ class ScanFiles {
       return false;
     }
   }
+
+  /// 扫描期间保持屏幕常亮(仅 Android,其它平台空实现)。
+  ///
+  /// 一页 200dpi 彩色在实测机型上要几十秒到几分钟,期间数据是「挤」出来的。
+  /// 若中途息屏,Android 会进入 Doze / App Standby,WiFi 射频降功率、TCP 长连接
+  /// 被回收,表现就是「扫描仪停止发送数据」。顶住屏幕常亮能避免这一类掉线。
+  /// 用的是窗口级 FLAG_KEEP_SCREEN_ON,不申请任何权限、也不改系统亮度设置。
+  static Future<void> keepScreenOn(bool on) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>(on ? 'keepScreenOn' : 'allowScreenOff');
+    } catch (_) {
+      // 老版本原生层没有这两个方法时忽略,不影响扫描本身
+    }
+  }
 }
