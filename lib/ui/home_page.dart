@@ -14,7 +14,6 @@ import 'about_page.dart';
 import 'history_page.dart';
 import 'layout_editor.dart';
 import 'print_settings_page.dart';
-import 'scan_page.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -274,12 +273,20 @@ class _HomePageState extends State<HomePage> {
   }
 
   // ---------------- 选文件 → 打印设置页 ----------------
+  /// 选文件并进入打印设置页。
+  ///
+  /// 照片支持一次选多张:移动端用系统相册多选(比文件选择器更符合直觉,
+  /// 且 Android 13+ 走系统 Photo Picker,无需存储权限);桌面端没有相册概念,
+  /// 退回文件对话框(该插件的 pickFiles 默认即多选)。
+  /// 多张图片按选择顺序合并排版,由 PrintSettingsPage 负责渲染与分页。
   Future<void> _pickAndPrint(ContentType type) async {
     List<String> paths = [];
+
     if (type == ContentType.photo && !Platform.isWindows) {
-      final x = await ImagePicker().pickImage(source: ImageSource.gallery);
-      if (x?.path != null) paths = [x!.path];
+      final picked = await ImagePicker().pickMultiImage();
+      paths = [for (final x in picked) x.path];
     } else {
+      // file_picker 13.x 的 pickFiles 默认即多选(pickFile 才是单选)
       final files = await FilePicker.pickFiles(
         type: FileType.custom,
         allowedExtensions: type == ContentType.pdf
@@ -291,6 +298,9 @@ class _HomePageState extends State<HomePage> {
       paths = [for (final f in files) if (f.path != null) f.path!];
     }
     if (paths.isEmpty || !mounted) return;
+    if (type == ContentType.photo && paths.length > 1) {
+      _addLog('已选择 ${paths.length} 张图片,按选择顺序合并排版');
+    }
     await _openPrintSettings(paths);
   }
 
@@ -357,19 +367,6 @@ class _HomePageState extends State<HomePage> {
     } catch (e) {
       _addLog('❌ 系统打印失败: $e');
     }
-  }
-
-  Future<void> _openScanPage() async {
-    await Navigator.push<bool>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ScanPage(
-          printer: _selected?.printer,
-          defaults: _options.copy(),
-          onSaveDefault: _applyOptions,
-        ),
-      ),
-    );
   }
 
   @override
@@ -531,22 +528,25 @@ class _HomePageState extends State<HomePage> {
           _contentButton(Icons.picture_as_pdf, '打印 PDF', ContentType.pdf),
           _contentButton(Icons.description, '办公文档', ContentType.office),
           _contentButton(Icons.settings_applications, '系统打印', null),
-          FilledButton.tonalIcon(
-            onPressed: _openScanPage,
-            icon: const Icon(Icons.document_scanner),
-            label: const Text('扫描'),
-          ),
         ],
       ),
     );
   }
 
   Widget _contentButton(IconData icon, String label, ContentType? type) {
-    return FilledButton.tonalIcon(
+    final button = FilledButton.tonalIcon(
       onPressed: () => type == null ? _pickAndSystemPrint() : _pickAndPrint(type),
       icon: Icon(icon),
       label: Text(label),
     );
+    // 照片按钮提示可多选,避免用户以为只能一张一张加
+    if (type == ContentType.photo) {
+      return Tooltip(
+        message: '可一次选择多张图片,按选择顺序合并排版',
+        child: button,
+      );
+    }
+    return button;
   }
 
   Widget _buildLogView() {
