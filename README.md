@@ -24,13 +24,13 @@ Android 版在「关于与法律声明」页提供**检查更新**，采用**双
 
 国内下载入口：<https://pure-print-mirror.app.workbuddy.host/?sharecode=QO4GAJMX7H>（含 Windows 版）。
 
-该镜像由 WorkBuddy 托管的静态目录 `pure-print-mirror` 提供，**每次发版后需要重新发布一次**（整目录覆盖，链接不变），并重新核对 `version.json` 里的 SHA-256 与实际下载文件一致。
+该镜像由 WorkBuddy 托管的静态目录提供，支持发版后整目录覆盖更新（链接不变），并已配合定时同步在发版后自动拉取最新 Release 并核对 `SHA256SUMS.txt`（最长约 1 小时延迟）。
 
 > 镜像定位是**国内加速通道，不是归档**：官方未承诺永久有效，也没有 SLA；平台侧调整或主动下线都会使链接失效。权威存档始终是 GitHub Release 与本地 `dist/` 目录，镜像失效时 App 会自动回退到 GitHub。
 
-APK 下载到应用私有缓存，按发布提供的 SHA-256 校验通过后，经 FileProvider 授权由系统安装器安装；已下载且校验通过的文件会复用。Windows 版同样能检查最新版本，但只展示发布页链接，不会自动下载安装。
+下载地址经域名白名单校验（仅 GitHub 与上述镜像域名）。APK 下载到应用私有缓存（流式 SHA-256 校验，并自动清理旧版本缓存包），校验通过后经 FileProvider 授权由系统安装器安装；已下载且校验通过的文件会复用。Windows 版同样能检查最新版本，但只展示发布页链接，不会自动下载安装。
 
-> 检查更新需要当前 WiFi 能访问互联网。App 为保证局域网打印稳定，会把进程绑定到 WiFi；若该 WiFi 仅用于连接打印机而无外网，检查更新会失败并给出提示，切换到可上网的网络后重试即可。
+> 检查更新需要当前 WiFi 能访问互联网。App 为保证局域网打印稳定，会在连接 WiFi 时把进程绑定到 WiFi（断开时自动解绑）；若该 WiFi 仅用于连接打印机而无外网，检查更新会失败并给出提示，切换到可上网的网络后重试即可。
 
 如需自行构建，见下方「构建」章节。
 
@@ -43,7 +43,7 @@ APK 下载到应用私有缓存，按发布提供的 SHA-256 校验通过后，�
 | 文件 | PDF、JPG/PNG/WebP/BMP/GIF、Word `.docx`、Excel `.xlsx`；多文件按顺序合并为连续排版 |
 | 导入 | 文件选择（**照片支持一次选多张：移动端走系统相册多选，Android 13+ 使用系统 Photo Picker，不需要存储权限**）、Android「分享到 / 用其他应用打开」、Windows 整窗拖放（支持拖入文件夹递归展开、格式过滤、去重） |
 | 设备 | mDNS 自动发现 `_ipp._tcp`、手动输入 IP/端口、能力探测、设备状态与墨量查询 |
-| 打印 | IPP `Print-Job` 直连；份数、彩色/黑白、双面、纸张；系统打印服务兜底；导出排版 PDF |
+| 打印 | IPP `Print-Job` 直连；份数、彩色/黑白、双面、纸张；多页且打印机支持 PDF 时自动合并单任务（保障自动双面与按套多份）；系统打印服务兜底；导出排版 PDF |
 | 版式 | A4/A3/A5/Letter/4×6/自定义纸张、横竖方向、自定义网格、页边距/格间距 mm、完整显示 / 铺满裁切、内容缩放 %、上下位置 %、每格边框、渲染 DPI |
 | 页面选择 | 页码范围（如 `1-3,5`、`2-`）、奇数页 / 偶数页 / 全部、逆序输出（便于手动双面） |
 | 预览 | **按需触发**：预览区内直接点「生成预览」，首张即时显示、其余逐张流式追加；生成中可随时取消，生成后可原地重新生成；72dpi 缩略图 + 后台 isolate 拼版 |
@@ -59,7 +59,7 @@ APK 下载到应用私有缓存，按发布提供的 SHA-256 校验通过后，�
 
 1. **按需**：打开页面不渲染任何内容，由用户点击按钮触发，可取消。
 2. **低分辨率**：预览 72dpi（A4 约 595×842px），足以覆盖显示区域，像素量约为 200dpi 的 1/7.7。
-3. **流式 + 增量**：页引用只持有文档字节与页码；逐页渲染成 JPEG 字节，后台 `Isolate.run` 完成解码/缩放/合成/编码；首张完成即回调给 UI，后续逐张追加。峰值内存与单张纸的页数相关，不再随文档总页数增长。
+3. **流式 + 增量 + 懒加载**：页引用只持有文件路径与页码（不常驻原图/PDF 字节）；逐页渲染成 JPEG 字节，后台 `Isolate.run` 完成解码/缩放/合成/编码；1×1 无变换 PDF/Office 页直接跳过二次编解码；首张完成即回调给 UI，后续逐张追加。峰值内存与单张纸的页数相关，不再随文档总页数增长。
 4. **限量**：预览最多 20 张，超出的部分不生成（打印仍输出全部）。
 5. **局部刷新**：预览与日志使用 `ValueNotifier` 局部重建，`Image.memory` 指定 `cacheWidth` 按显示尺寸解码。
 
@@ -78,19 +78,21 @@ APK 下载到应用私有缓存，按发布提供的 SHA-256 校验通过后，�
 `.github/workflows/release.yml` 配置了 GitHub Actions，**推送 `v*` tag 即自动构建并发布 Release**：
 
 ```bash
-git tag v1.8.1
-git push origin v1.8.1
+git tag v1.9.4
+git push origin v1.9.4
 ```
+
+**发版需同步三处版本**：`pubspec.yaml` 的 `version`、`lib/update/updater.dart` 的 `_kFallbackVersion`，以及 `git tag vX.Y.Z`（桌面端实际版本由 CI 通过 `--dart-define=APP_VERSION=...` 注入）。
 
 流水线包含三个 job：
 
-1. `build-android`（ubuntu-latest）：JDK 17 + Flutter 3.50.0 → 静态分析、三组回归测试 → `flutter build apk --release --split-per-abi --target-platform android-arm64`。
+1. `build-android`（ubuntu-latest）：JDK 17 + Flutter 3.50.0 → 静态分析、四组回归测试（版式、奇偶/逆序、拖入整理、办公文档中文字体） → 注入正式签名 Secrets → `flutter build apk --release --split-per-abi --target-platform android-arm64`。
 2. `build-windows`（windows-latest）：预下载两版 pdfium → `tool/patch_windows_plugins.py` 修补插件 CMake（避免 `pdfx` 与 `printing` 的 `download_project` 前缀冲突）→ `flutter build windows --release` → 打包便携 zip。
 3. `publish`：汇总两个产物、生成 `SHA256SUMS.txt`、创建 Release 并上传。
 
 也可以到 Actions 页面手动运行 `Release` workflow：默认 `publish=false`，**只构建、不发布**（用于验证 CI）；需要发布时把 `publish` 设为 true 并填写 `test_tag`。
 
-> 普通的 `git push`（不带 tag）**不会**触发发版，只更新源码。
+> 普通的 `git push`（不带 tag）**不会**触发发版，只更新源码。正式签名 keystore 仅保存在 GitHub Actions Secrets 中，**本地构建默认回退 debug 签名**，不可用于覆盖安装或正式分发。
 
 ## 构建
 
@@ -146,9 +148,17 @@ PUREPRINT_SELFTEST=1 PUREPRINT_OUT=D:\_pp_out PUREPRINT_HOST=192.168.1.100 pure_
 ```bash
 dart analyze lib
 dart run tool/test_layout.dart        # 版式
+dart run tool/test_parity.dart        # 奇偶页 / 逆序
 dart run tool/test_drop_files.dart    # 拖入整理
 dart run tool/test_office_font.dart   # 办公文档中文渲染
 ```
+
+开发约定：
+
+- 仓库未按新版 `dart format`（tall style）统一格式化，修改代码后**不要对整文件执行 `dart format`**，只需跑 `dart analyze lib` 验证。
+- `.gitattributes` 规定文本文件统一 `LF` 行尾；若曾通过 API 批量上传，请执行 `git add --renormalize .`。
+- 若仓库位于 OneDrive 等同步盘内，Android 构建可能遇到文件锁冲突，建议复制到纯本地目录构建。
+- `file_picker` 13.x 已移除 `allowMultiple` 参数，`pickFiles` 默认多选（`pickFile` 为单选）。
 
 `tool/generate_notices.py` 可依据 `pubspec.lock` 重新生成 `assets/licenses/THIRD_PARTY_NOTICES.txt`。
 
@@ -163,6 +173,7 @@ lib/
   print/         渲染管线、版式拼版、页码范围、文件类型、拖入整理、系统打印
   office/        docx/xlsx → PDF 简化转换（zip + xml 解析）
   ui/            移动端设置页、Windows 三栏工作台、共享版式控件、关于/历史
+  update/        应用内更新（双源切换、流式 SHA-256 校验、FileProvider 安装）
   storage/       本地持久化（SharedPreferences）
   share/         Android 分享导入
   dev/           Windows exe 端到端自检
@@ -171,9 +182,11 @@ assets/          中文字体、第三方许可声明
 
 ## 协议适配说明
 
-部分 Epson 机型的嵌入式 IPP 服务要求 RFC 2817 就地 TLS 升级：明文 `OPTIONS *` + `Upgrade: TLS/1.0` → `101 Switching Protocols` → 同一连接 TLS 握手 → IPP POST；响应还包含外层 UPnP 与内层 IPP 两层 HTTP 头。客户端已按实测行为适配，但**不同机型固件差异较大**，不保证兼容所有设备。
+部分 Epson 机型的嵌入式 IPP 服务要求 RFC 2817 就地 TLS 升级：明文 `OPTIONS *` + `Upgrade: TLS/1.0` → `101 Switching Protocols` → 同一连接 TLS 握手 → IPP POST；响应还包含外层 UPnP 与内层 IPP 两层 HTTP 头。客户端已按实测行为适配（并增加超时/异常连接释放与大任务动态超时），但**不同机型固件差异较大**，不保证兼容所有设备。
 
-`.docx` / `.xlsx` 采用简化解析（文本、表格、段落顺序）生成 PDF，**不追求与 Office/WPS 像素级一致**；复杂版式请先用 Office 导出为 PDF 再打印。
+`.docx` / `.xlsx` 采用简化解析（文本、表格、段落顺序；支持 Excel 工作表数字排序、空单元格列对齐、宽表自动横版，以及 DOCX 换行与标题/加粗）生成 PDF，**不追求与 Office/WPS 像素级一致**；复杂版式请先用 Office 导出为 PDF 再打印。
+
+> **关于扫描功能**：自 v1.9.3 起已彻底移除扫描功能（原 `lib/scan/`、`scan_page.dart`）。实测部分 Epson 机型（如 L3350）在标准 eSCL 300dpi 彩色 A4 下仅返回 117–154 KB 后停滞，官方客户端走私有 ESC/I-2 协议，无法基于公开标准可靠复现。
 
 ---
 
