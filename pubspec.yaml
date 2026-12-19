@@ -37,8 +37,9 @@ dependencies:
   pdf: ^3.13.1
   archive: ^4.7.0
   xml: ^7.1.0
-  pdfx: ^2.11.0
-  printing: ^5.15.1
+  # 精确锁定版本:Windows CI 依赖 patch_windows_plugins.py 修补其 CMake,pdfx 2.11.1 会导致 LNK1181
+  pdfx: 2.11.0
+  printing: 5.15.1
   shared_preferences: ^2.5.6
   desktop_drop: ^0.8.0
   crypto: ^3.0.8
