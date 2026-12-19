@@ -54,6 +54,7 @@ jobs:
         run: |
           dart analyze lib
           dart run tool/test_layout.dart
+          dart run tool/test_parity.dart
           dart run tool/test_drop_files.dart
           dart run tool/test_office_font.dart
 

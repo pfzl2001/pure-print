@@ -341,58 +341,85 @@ class IppClient {
   }
 
   // ---------------- RFC 2817 就地 TLS 升级 ----------------
+  static bool _endsWithHeaderEnd(List<int> buf, int checkedFrom) {
+    final start = math.max(0, checkedFrom - 3);
+    for (var i = start; i + 3 < buf.length; i++) {
+      if (buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 按数据量动态计算响应超时,避免大图/多页 PDF 被 20s 误杀
+  static Duration _responseTimeout(int bodyLength) {
+    final extraSec = bodyLength ~/ (64 * 1024); // 每 64KB 额外 1s
+    return Duration(seconds: (25 + extraSec).clamp(25, 90));
+  }
+
   Future<Uint8List> _postUpgrade(IppPrinter p, Uint8List body) async {
     final socket = await Socket.connect(p.host, p.port,
         timeout: const Duration(seconds: 8));
-    final buf = BytesBuilder();
-    final ready = Completer<void>();
-    late StreamSubscription<List<int>> sub;
-    sub = socket.listen((data) {
-      buf.add(data);
-      if (!ready.isCompleted &&
-          latin1.decode(buf.toBytes(), allowInvalid: true).contains('\r\n\r\n')) {
-        ready.complete();
-        sub.pause();
+    SecureSocket? secure;
+    StreamSubscription<List<int>>? sub;
+    try {
+      final headerBytes = <int>[];
+      final ready = Completer<void>();
+      sub = socket.listen((data) {
+        final prevLen = headerBytes.length;
+        headerBytes.addAll(data);
+        if (!ready.isCompleted && _endsWithHeaderEnd(headerBytes, prevLen)) {
+          ready.complete();
+          sub?.pause();
+        }
+      }, onError: (Object e) {
+        if (!ready.isCompleted) ready.completeError(e);
+      }, onDone: () {
+        if (!ready.isCompleted) {
+          ready.completeError(IppException('TLS 升级协商前连接已关闭'));
+        }
+      });
+
+      final options = 'OPTIONS * HTTP/1.1\r\nHost: ${p.host}:${p.port}\r\n'
+          'Upgrade: TLS/1.0\r\nConnection: Upgrade\r\n'
+          'Content-Length: 0\r\n\r\n';
+      socket.add(utf8.encode(options));
+      await socket.flush();
+      await ready.future.timeout(const Duration(seconds: 8));
+      final head = latin1.decode(headerBytes, allowInvalid: true);
+      final statusLine = head.split('\r\n').first;
+      // 收紧判断:以前只要响应里任意位置出现 "101" 就误判(如 Content-Length: 1010),
+      // 会在明文连接上强行做 TLS 握手,拿回来的自然不是 IPP 报文。
+      if (!RegExp(r'^HTTP/\d\.\d\s+101\b').hasMatch(statusLine)) {
+        throw IppException('TLS 升级协商失败: $statusLine');
       }
-    }, onError: (Object e) {
-      if (!ready.isCompleted) ready.completeError(e);
-    });
 
-    final options = 'OPTIONS * HTTP/1.1\r\nHost: ${p.host}:${p.port}\r\n'
-        'Upgrade: TLS/1.0\r\nConnection: Upgrade\r\n'
-        'Content-Length: 0\r\n\r\n';
-    socket.add(utf8.encode(options));
-    await socket.flush();
-    await ready.future.timeout(const Duration(seconds: 8));
-    final head = latin1.decode(buf.toBytes(), allowInvalid: true);
-    final statusLine = head.split('\r\n').first;
-    // 收紧判断:以前只要响应里任意位置出现 "101" 就误判(如 Content-Length: 1010),
-    // 会在明文连接上强行做 TLS 握手,拿回来的自然不是 IPP 报文。
-    if (!RegExp(r'^HTTP/\d\.\d\s+101\b').hasMatch(statusLine)) {
-      socket.destroy();
-      throw IppException('TLS 升级协商失败: $statusLine');
-    }
+      secure = await SecureSocket.secure(socket,
+              host: p.host, onBadCertificate: (_) => true)
+          .timeout(const Duration(seconds: 12));
 
-    final secure = await SecureSocket.secure(socket,
-            host: p.host, onBadCertificate: (_) => true)
-        .timeout(const Duration(seconds: 12));
-
-    final httpHead = 'POST ${p.path} HTTP/1.1\r\nHost: ${p.host}:${p.port}\r\n'
-        'Content-Type: application/ipp\r\nContent-Length: ${body.length}\r\n'
-        'Connection: close\r\n\r\n';
-    secure.add(utf8.encode(httpHead));
-    await secure.flush();
-    await Future.delayed(const Duration(milliseconds: 120));
-    for (var i = 0; i < body.length; i += 4096) {
-      secure.add(body.sublist(i, math.min(i + 4096, body.length)));
+      final httpHead = 'POST ${p.path} HTTP/1.1\r\nHost: ${p.host}:${p.port}\r\n'
+          'Content-Type: application/ipp\r\nContent-Length: ${body.length}\r\n'
+          'Connection: close\r\n\r\n';
+      secure.add(utf8.encode(httpHead));
       await secure.flush();
-      await Future.delayed(const Duration(milliseconds: 8));
+      await Future.delayed(const Duration(milliseconds: 60));
+      const chunkSize = 16384;
+      for (var i = 0; i < body.length; i += chunkSize) {
+        final end = math.min(i + chunkSize, body.length);
+        secure.add(Uint8List.sublistView(body, i, end));
+        await secure.flush();
+      }
+      final resp = await secure
+          .fold<BytesBuilder>(BytesBuilder(), (bb, d) => bb..add(d))
+          .timeout(_responseTimeout(body.length));
+      await secure.close();
+      return resp.toBytes();
+    } finally {
+      await sub?.cancel();
+      secure?.destroy();
+      socket.destroy();
     }
-    final resp = await secure
-        .fold<BytesBuilder>(BytesBuilder(), (bb, d) => bb..add(d))
-        .timeout(const Duration(seconds: 20));
-    await secure.close();
-    return resp.toBytes();
   }
 
   // ---------------- 普通 HTTP / 直接 HTTPS ----------------
@@ -408,7 +435,8 @@ class IppClient {
       req.headers.set(HttpHeaders.connectionHeader, 'close');
       req.contentLength = body.length;
       req.add(body);
-      final response = await req.close().timeout(const Duration(seconds: 20));
+      final response =
+          await req.close().timeout(_responseTimeout(body.length));
       final all = await response
           .fold<BytesBuilder>(BytesBuilder(), (bb, c) => bb..add(c));
       if (response.statusCode != 200) {
@@ -535,7 +563,10 @@ class IppClient {
       },
       jobInts: {'copies': copies},
     );
-    final body = Uint8List.fromList([...header, ...documentData]);
+    final bodyBuilder = BytesBuilder(copy: false)
+      ..add(header)
+      ..add(documentData);
+    final body = bodyBuilder.takeBytes();
     final (resp, used) = await _postWithFallback(printer, body);
     final (status, attrs) = _parse(resp);
     if (status > 0x00FF) {

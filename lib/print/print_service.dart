@@ -70,35 +70,75 @@ class PreviewResult {
       : '共 $totalSheets 张';
 }
 
-/// 单个逻辑页的引用:只持有文档字节与页码,不持有解码后的位图。
-/// 同一文档的所有页共享同一份 bytes,不会随页数复制。
+/// 单个逻辑页的引用:只持有路径与页码,不常驻文档或照片字节。
+/// 批量选几十张高清照片或大 PDF 时,峰值内存不再随输入总大小增长。
 class _PageRef {
-  final Uint8List bytes;
+  final String path;
   final int page; // PDF 内 1 起;照片固定为 0
   final bool isPhoto;
-  final String source;
+  final bool isOffice;
 
-  const _PageRef(this.bytes, this.page, this.isPhoto, this.source);
+  const _PageRef(this.path, this.page, this.isPhoto, this.isOffice);
 }
 
-/// 轻量第一遍:统计页数,不做任何光栅化
+/// 轻量 office→PDF 缓存(仅保留最近 4 个文件,按路径+修改时间+大小失效),
+/// 避免「生成预览 → 点打印」重复解析同一份 docx/xlsx。
+final Map<String, ({int mtimeMs, int size, Uint8List pdf})> _officePdfCache = {};
+
+Future<Uint8List> _loadOfficePdf(String path) async {
+  final stat = await File(path).stat();
+  final cached = _officePdfCache[path];
+  if (cached != null &&
+      cached.mtimeMs == stat.modified.millisecondsSinceEpoch &&
+      cached.size == stat.size) {
+    return cached.pdf;
+  }
+  final pdf = await OfficeToPdf.convert(path);
+  if (_officePdfCache.length >= 4) {
+    _officePdfCache.remove(_officePdfCache.keys.first);
+  }
+  _officePdfCache[path] = (
+    mtimeMs: stat.modified.millisecondsSinceEpoch,
+    size: stat.size,
+    pdf: pdf,
+  );
+  return pdf;
+}
+
+Future<Uint8List> _loadDocBytes(_PageRef ref) =>
+    ref.isOffice ? _loadOfficePdf(ref.path) : File(ref.path).readAsBytes();
+
+/// 判断当前排版是否满足「1×1 无变换直通」条件:
+/// 当来源本身已是按目标分辨率渲染好的 PDF 页 JPEG 时,可直接输出,
+/// 跳过 Isolate 内的二次解码/缩放/重编码,既提速又避免画质损失。
+bool _isPassthroughLayout(PrintOptions o) =>
+    o.rows == 1 &&
+    o.cols == 1 &&
+    o.marginMm == 0 &&
+    o.gapMm == 0 &&
+    o.fit == 'contain' &&
+    o.scalePct == 100 &&
+    o.offsetPct == 0 &&
+    !o.sheetBorder;
+
+/// 轻量第一遍:统计页数,不做光栅化,也不把照片/PDF 字节全部常驻内存
 Future<List<_PageRef>> _collectPageRefs(
   List<String> paths,
   void Function(String)? onProgress,
 ) async {
   final refs = <_PageRef>[];
   for (final path in paths) {
-    final name = path.split(Platform.pathSeparator).last;
+    final name = path.split(RegExp(r'[\\/]')).last;
     final type = contentTypeOf(path);
     if (type == null) throw ArgumentError('暂不支持的文件格式: $name');
-    final raw = await File(path).readAsBytes();
     if (type == ContentType.photo) {
-      refs.add(_PageRef(raw, 0, true, path));
+      refs.add(_PageRef(path, 0, true, false));
       continue;
     }
-    final bytes = type == ContentType.pdf
-        ? raw
-        : await OfficeToPdf.convert(path);
+    final isOffice = type == ContentType.office;
+    final bytes = isOffice
+        ? await _loadOfficePdf(path)
+        : await File(path).readAsBytes();
     final doc = await pdfx.PdfDocument.openData(bytes);
     int count;
     try {
@@ -107,7 +147,7 @@ Future<List<_PageRef>> _collectPageRefs(
       await doc.close();
     }
     for (var i = 1; i <= count; i++) {
-      refs.add(_PageRef(bytes, i, false, path));
+      refs.add(_PageRef(path, i, false, isOffice));
     }
     onProgress?.call('$name: $count 页');
   }
@@ -122,11 +162,12 @@ Future<Uint8List> _renderPageJpeg(
   int quality,
   Map<String, pdfx.PdfDocument> docs,
 ) async {
-  if (ref.isPhoto) return ref.bytes;
-  var doc = docs[ref.source];
+  if (ref.isPhoto) return File(ref.path).readAsBytes();
+  var doc = docs[ref.path];
   if (doc == null) {
-    doc = await pdfx.PdfDocument.openData(ref.bytes);
-    docs[ref.source] = doc;
+    final bytes = await _loadDocBytes(ref);
+    doc = await pdfx.PdfDocument.openData(bytes);
+    docs[ref.path] = doc;
   }
   final page = await doc.getPage(ref.page);
   try {
@@ -224,25 +265,30 @@ Future<_SheetBatch> _buildSheetsStreaming(
   final scale = dpi / 72.0;
   final docs = <String, pdfx.PdfDocument>{};
   final sheets = <Uint8List>[];
+  final passthrough = _isPassthroughLayout(o);
 
   try {
     for (var s = 0; s < limit; s++) {
       if (cancelled?.call() ?? false) throw const PreviewCancelledException();
       final tiles = <Uint8List>[];
+      _PageRef? singleRef;
       for (var k = 0; k < per; k++) {
         if (cancelled?.call() ?? false) throw const PreviewCancelledException();
         final pos = s * per + k;
         if (pos >= indices.length) break;
+        final ref = refs[indices[pos] - 1];
+        singleRef = ref;
         tiles.add(
-          await _renderPageJpeg(
-            refs[indices[pos] - 1],
-            scale,
-            jpegQuality,
-            docs,
-          ),
+          await _renderPageJpeg(ref, scale, jpegQuality, docs),
         );
       }
-      final jpeg = await _composeInIsolate(tiles, layout);
+      // 1×1 无变换直通:PDF/Office 页已按目标 DPI 渲染为 JPEG,跳过二次编解码
+      final jpeg = (passthrough &&
+              tiles.length == 1 &&
+              singleRef != null &&
+              !singleRef.isPhoto)
+          ? tiles.first
+          : await _composeInIsolate(tiles, layout);
       sheets.add(jpeg);
       // 首张完成即刻回调,UI 可以马上显示,不必等整份文档生成完
       onSheet?.call(s, jpeg, limit);
@@ -286,6 +332,29 @@ class PrintOptions {
   String fit = 'contain'; // contain / cover
   double scalePct = 100, offsetPct = 0;
   bool sheetBorder = false;
+
+  /// 复制除「单次文档页码/奇偶/逆序」外的全部版式与打印默认项
+  void applyLayoutFrom(PrintOptions o) {
+    copies = o.copies;
+    color = o.color;
+    duplex = o.duplex;
+    renderDpi = o.renderDpi;
+    paper = o.paper;
+    paperWmm = o.paperWmm;
+    paperHmm = o.paperHmm;
+    orientation = o.orientation;
+    rows = o.rows;
+    cols = o.cols;
+    marginMm = o.marginMm;
+    gapMm = o.gapMm;
+    fit = o.fit;
+    scalePct = o.scalePct;
+    offsetPct = o.offsetPct;
+    sheetBorder = o.sheetBorder;
+    pageRange = '';
+    parity = 'all';
+    reverse = false;
+  }
 
   PrintOptions copy() => PrintOptions()
     ..copies = copies
@@ -646,11 +715,13 @@ class PrintService {
     if (paths.isEmpty) throw ArgumentError('没有选择文件');
     onProgress?.call('正在连接打印机...');
     IppPrinter endpoint;
+    PrinterCapabilities? caps;
     try {
-      final (caps, ep) = await _client.getCapabilities(printer);
+      final (c, ep) = await _client.getCapabilities(printer);
+      caps = c;
       endpoint = ep;
       onProgress?.call(
-        '已连接: ${caps.makeAndModel.isEmpty ? endpoint.host : caps.makeAndModel}'
+        '已连接: ${c.makeAndModel.isEmpty ? endpoint.host : c.makeAndModel}'
         ' (${endpoint.transport == IppTransport.upgrade ? "TLS 升级" : "IPP"} '
         '${endpoint.host}:${endpoint.port}${endpoint.path})',
       );
@@ -665,7 +736,39 @@ class PrintService {
     final output =
         sheets ??
         await buildSheetsFromPaths(paths, options, onProgress: onProgress);
-    final name = paths.first.split(Platform.pathSeparator).last;
+    final name = paths.first.split(RegExp(r'[\\/]')).last;
+
+    // 多页 + 支持 PDF 且需要自动双面或按份成套打印时,合并成单个 PDF 一次发送,
+    // 否则单页 image/jpeg 任务无法自动双面,多份也会变成「每张连续×N」而非按套输出。
+    final preferSinglePdf = output.length > 1 &&
+        (options.duplex || options.copies > 1) &&
+        (caps?.supportsPdf ?? false);
+    if (preferSinglePdf) {
+      try {
+        onProgress?.call('打印机支持 PDF,正在合并 ${output.length} 张纸为单个 PDF 任务...');
+        final pdfBytes = await sheetsToPdf(output, options);
+        onProgress?.call(
+          '发送 PDF 任务 (${(pdfBytes.length / 1024).toStringAsFixed(0)} KB)...',
+        );
+        final (accepted, _) = await _client.printJob(
+          endpoint,
+          pdfBytes,
+          format: 'application/pdf',
+          jobName: name,
+          copies: options.copies,
+          color: options.color,
+          duplex: options.duplex && (caps?.supportsDuplex ?? false),
+          media: options.ippMedia,
+        );
+        onProgress?.call(accepted);
+        final m = RegExp(r'job-id=(\d+)').firstMatch(accepted);
+        final id = m == null ? '' : ' · job-id=${m.group(1)!}';
+        return '打印完成 (${output.length} 张纸 / ${paths.length} 个文档, PDF)$id';
+      } catch (e) {
+        onProgress?.call('PDF 任务发送失败($e),回退逐张 JPEG 发送...');
+      }
+    }
+
     final jobIds = <String>[];
     for (var i = 0; i < output.length; i++) {
       onProgress?.call(

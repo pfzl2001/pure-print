@@ -33,6 +33,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private var wifiNetwork: Network? = null
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
     private var channel: MethodChannel? = null
     private var pendingShare: List<String> = emptyList()
 
@@ -122,16 +123,38 @@ class MainActivity : FlutterActivity() {
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .build()
-        cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+        val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 wifiNetwork = network
                 cm.bindProcessToNetwork(network)
             }
 
             override fun onLost(network: Network) {
-                if (wifiNetwork == network) wifiNetwork = null
+                if (wifiNetwork == network) {
+                    wifiNetwork = null
+                    // 断开 WiFi 后解除进程绑定,避免网络请求仍卡在已失效句柄
+                    cm.bindProcessToNetwork(null)
+                }
             }
-        })
+        }
+        wifiCallback = cb
+        cm.registerNetworkCallback(request, cb)
+    }
+
+    override fun onDestroy() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        wifiCallback?.let {
+            try {
+                cm?.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+        }
+        wifiCallback = null
+        try {
+            cm?.bindProcessToNetwork(null)
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
     }
 
     @SuppressLint("MissingPermission")

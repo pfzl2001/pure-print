@@ -165,6 +165,7 @@ class _DesktopPageState extends State<DesktopPage> {
   /// 文件列表或版式变更后,预览作废并让进行中的任务自行退出
   void _markDirty() {
     _generation++;
+    _busy = false;
     _preview.value = <Uint8List>[];
     _previewStatus.value = '';
     _totalSheets = 0;

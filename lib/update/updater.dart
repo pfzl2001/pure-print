@@ -191,10 +191,24 @@ class AppUpdater {
     }
   }
 
-  static bool _verified(List<int> bytes, String expected) {
+  /// 流式计算 SHA-256,避免把整个 APK 一次性读进内存
+  static Future<bool> _verifiedFile(File file, String expected) async {
     if (expected.isEmpty) return true;
-    return sha256.convert(bytes).toString().toLowerCase() ==
-        expected.toLowerCase();
+    final digest = await sha256.bind(file.openRead()).first;
+    return digest.toString().toLowerCase() == expected.toLowerCase();
+  }
+
+  /// 清理 updates 目录下的旧版本安装包,避免长期占用缓存空间
+  static Future<void> _pruneOldApks(Directory dir, String keepName) async {
+    try {
+      await for (final entity in dir.list()) {
+        if (entity is File &&
+            entity.path.toLowerCase().endsWith('.apk') &&
+            !entity.path.endsWith('${Platform.pathSeparator}$keepName')) {
+          await entity.delete();
+        }
+      }
+    } catch (_) {}
   }
 
   /// 下载到应用私有缓存。已下载且校验通过的文件直接复用,避免重复流量。
@@ -213,11 +227,12 @@ class AppUpdater {
     final dir = Directory(
         '$dirPath${Platform.pathSeparator}updates')
       ..createSync(recursive: true);
-    final file =
-        File('${dir.path}${Platform.pathSeparator}pure_print-${info.version}.apk');
+    final fileName = 'pure_print-${info.version}.apk';
+    final file = File('${dir.path}${Platform.pathSeparator}$fileName');
+    await _pruneOldApks(dir, fileName);
 
     if (await file.exists()) {
-      if (_verified(await file.readAsBytes(), info.checksum)) return file.path;
+      if (await _verifiedFile(file, info.checksum)) return file.path;
       await file.delete();
     }
 
@@ -226,7 +241,7 @@ class AppUpdater {
     try {
       final req = await client.getUrl(Uri.parse(info.apkUrl));
       req.headers.set('User-Agent', 'PurePrint-App');
-      final resp = await req.close();
+      final resp = await req.close().timeout(const Duration(seconds: 30));
       if (resp.statusCode != 200) {
         throw HttpException('下载失败,HTTP ${resp.statusCode}');
       }
@@ -234,14 +249,20 @@ class AppUpdater {
       final total = contentLength > 0 ? contentLength : info.size;
       final sink = file.openWrite();
       var received = 0;
-      await for (final chunk in resp) {
-        sink.add(chunk);
-        received += chunk.length;
-        onProgress?.call(received, total);
+      try {
+        await for (final chunk in resp.timeout(const Duration(seconds: 30))) {
+          sink.add(chunk);
+          received += chunk.length;
+          onProgress?.call(received, total);
+        }
+        await sink.close();
+      } catch (e) {
+        await sink.close();
+        if (await file.exists()) await file.delete();
+        rethrow;
       }
-      await sink.close();
 
-      if (!_verified(await file.readAsBytes(), info.checksum)) {
+      if (!await _verifiedFile(file, info.checksum)) {
         await file.delete();
         throw StateError('APK 校验失败,已丢弃下载文件');
       }

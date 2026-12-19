@@ -44,9 +44,24 @@ class OfficeToPdf {
         if (tag == 'p') {
           final text = _paragraphText(el);
           if (text.trim().isNotEmpty) {
+            final pStyle = el
+                .findElements('w:pPr')
+                .firstOrNull
+                ?.findElements('w:pStyle')
+                .firstOrNull
+                ?.getAttribute('w:val')
+                ?.toLowerCase();
+            final isTitle = pStyle != null &&
+                (pStyle.contains('title') || pStyle.contains('heading'));
+            final hasBoldRun = el
+                .findAllElements('w:rPr')
+                .any((rpr) => rpr.findElements('w:b').isNotEmpty);
             blocks.add(pw.Padding(
-              padding: const pw.EdgeInsets.only(bottom: 6),
-              child: pw.Text(text, style: _style(12)),
+              padding: pw.EdgeInsets.only(bottom: isTitle ? 8 : 6),
+              child: pw.Text(
+                text,
+                style: _style(isTitle ? 15 : 12, bold: isTitle || hasBoldRun),
+              ),
             ));
           }
         } else if (tag == 'tbl') {
@@ -63,8 +78,17 @@ class OfficeToPdf {
 
   static String _paragraphText(xml.XmlElement p) {
     final buf = StringBuffer();
-    for (final t in p.findAllElements('w:t')) {
-      buf.write(t.innerText);
+    for (final node in p.descendants) {
+      if (node is xml.XmlElement) {
+        final local = node.name.local;
+        if (local == 't') {
+          buf.write(node.innerText);
+        } else if (local == 'br' || local == 'cr') {
+          buf.write('\n');
+        } else if (local == 'tab') {
+          buf.write('\t');
+        }
+      }
     }
     return buf.toString();
   }
@@ -119,8 +143,9 @@ class OfficeToPdf {
         .where((f) =>
             f.name.startsWith('xl/worksheets/sheet') && f.name.endsWith('.xml'))
         .toList()
-      ..sort((a, b) => a.name.compareTo(b.name));
+      ..sort((a, b) => _sheetNumber(a.name).compareTo(_sheetNumber(b.name)));
 
+    var maxColsOverall = 0;
     for (var i = 0; i < sheetFiles.length; i++) {
       final name = i < sheetNames.length ? sheetNames[i] : sheetFiles[i].name;
       blocks.add(pw.Text('工作表:$name', style: _style(14, bold: true)));
@@ -129,29 +154,56 @@ class OfficeToPdf {
       final sheetDoc =
           xml.XmlDocument.parse(utf8Decode(sheetFiles[i].content as List<int>));
       final rows = <List<String>>[];
+      var sheetMaxCols = 0;
       for (final row in sheetDoc.findAllElements('row')) {
-        final cells = <String>[];
+        final rowCells = <int, String>{};
+        var fallbackCol = 0;
+        var rowMaxCol = -1;
         for (final c in row.findElements('c')) {
+          final ref = c.getAttribute('r');
+          final colIdx = ref != null ? (_colIndexFromRef(ref) ?? fallbackCol) : fallbackCol;
+          fallbackCol = colIdx + 1;
           final type = c.getAttribute('t');
           final v = c.findElements('v').firstOrNull?.innerText ?? '';
           final inlineStrs = c.findElements('is');
+          String cellText;
           if (type == 's' && v.isNotEmpty) {
             final idx = int.tryParse(v) ?? -1;
-            cells.add(idx >= 0 && idx < shared.length ? shared[idx] : v);
+            cellText = idx >= 0 && idx < shared.length ? shared[idx] : v;
           } else if (type == 'inlineStr' && inlineStrs.isNotEmpty) {
             final buf = StringBuffer();
             for (final t in inlineStrs.first.findAllElements('t')) {
               buf.write(t.innerText);
             }
-            cells.add(buf.toString());
+            cellText = buf.toString();
           } else {
-            cells.add(v);
+            cellText = v;
+          }
+          if (cellText.isNotEmpty) {
+            rowCells[colIdx] = cellText;
+            if (colIdx > rowMaxCol) rowMaxCol = colIdx;
           }
         }
-        if (cells.any((e) => e.isNotEmpty)) rows.add(cells);
+        if (rowMaxCol >= 0) {
+          if (rowMaxCol + 1 > sheetMaxCols) sheetMaxCols = rowMaxCol + 1;
+          rows.add(List<String>.generate(
+            rowMaxCol + 1,
+            (col) => rowCells[col] ?? '',
+          ));
+        }
       }
+      if (sheetMaxCols > maxColsOverall) maxColsOverall = sheetMaxCols;
       if (rows.isNotEmpty) {
-        blocks.add(_table(rows, fontSize: 9));
+        // 统一每行列数,避免短行导致表格边框不齐
+        for (var r = 0; r < rows.length; r++) {
+          if (rows[r].length < sheetMaxCols) {
+            rows[r] = [
+              ...rows[r],
+              ...List<String>.filled(sheetMaxCols - rows[r].length, ''),
+            ];
+          }
+        }
+        blocks.add(_table(rows, fontSize: sheetMaxCols > 8 ? 7.5 : 9));
       } else {
         blocks.add(pw.Text('(空工作表)', style: _style(11)));
       }
@@ -160,7 +212,33 @@ class OfficeToPdf {
     if (blocks.isEmpty) {
       blocks.add(pw.Text('(未找到工作表数据)', style: _style(11)));
     }
-    return _buildPdf(blocks);
+    // 宽表(>8 列)自动切换横版 A4,避免内容被挤成竖条
+    return _buildPdf(blocks, landscape: maxColsOverall > 8);
+  }
+
+  /// 提取 xl/worksheets/sheet12.xml 中的数字序号 12,避免字典序把 sheet10 排在 sheet2 前面
+  static int _sheetNumber(String name) {
+    final m = RegExp(r'sheet(\d+)\.xml$').firstMatch(name);
+    return m == null ? 0 : (int.tryParse(m.group(1)!) ?? 0);
+  }
+
+  /// 解析 Excel 单元格引用(如 "C12" → 列索引 2, "AA1" → 26)
+  static int? _colIndexFromRef(String ref) {
+    var col = 0;
+    var hasLetter = false;
+    for (var i = 0; i < ref.length; i++) {
+      final code = ref.codeUnitAt(i);
+      if (code >= 65 && code <= 90) {
+        col = col * 26 + (code - 64);
+        hasLetter = true;
+      } else if (code >= 97 && code <= 122) {
+        col = col * 26 + (code - 96);
+        hasLetter = true;
+      } else {
+        break;
+      }
+    }
+    return hasLetter ? col - 1 : null;
   }
 
   // ---------------- PDF 输出 ----------------
@@ -200,18 +278,22 @@ class OfficeToPdf {
     );
   }
 
-  static Future<Uint8List> _buildPdf(List<pw.Widget> blocks) async {
-    // theme 兜底:即使某处漏传 style,默认文本也走中文字体(不再回落 Helvetica)
+  static Future<Uint8List> _buildPdf(
+    List<pw.Widget> blocks, {
+    bool landscape = false,
+  }) async {
+    // theme 兜底:即使某处漏传 style,默认/粗体文本也走中文字体(不再回落 Helvetica)
     final theme = _cjkFont == null
         ? null
         : pw.ThemeData.withFont(
             base: _cjkFont,
+            bold: _cjkFont,
             fontFallback: [_cjkFont!],
           );
     final doc = pw.Document(theme: theme);
     doc.addPage(pw.MultiPage(
-      pageFormat: PdfPageFormat.a4,
-      margin: const pw.EdgeInsets.all(40),
+      pageFormat: landscape ? PdfPageFormat.a4.landscape : PdfPageFormat.a4,
+      margin: pw.EdgeInsets.all(landscape ? 28 : 40),
       build: (_) => blocks,
     ));
     return doc.save();

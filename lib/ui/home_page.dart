@@ -1,4 +1,5 @@
 // 纯净打印 - 手机端主界面:打印机发现、分享导入、内容选择、默认设置、状态与记录
+import 'dart:async';
 import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:file_picker/file_picker.dart';
@@ -23,6 +24,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   final _discovery = PrinterDiscovery();
+  StreamSubscription<DiscoveredPrinter>? _discoverySub;
   final _printService = PrintService();
   final List<DiscoveredPrinter> _printers = [];
   DiscoveredPrinter? _selected;
@@ -39,7 +41,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    _discovery.stream.listen((dp) {
+    _discoverySub = _discovery.stream.listen((dp) {
       if (!mounted) return;
       setState(() {
         if (!_printers.any((p) => p.printer.host == dp.printer.host)) {
@@ -67,26 +69,7 @@ class _HomePageState extends State<HomePage> {
     final saved = await AppStore.loadOptions();
     if (!mounted) return;
     setState(() {
-      _options.copies = saved.copies;
-      _options.color = saved.color;
-      _options.duplex = saved.duplex;
-      _options.renderDpi = saved.renderDpi;
-      _options.paper = saved.paper;
-      _options.paperWmm = saved.paperWmm;
-      _options.paperHmm = saved.paperHmm;
-      _options.orientation = saved.orientation;
-      _options.rows = saved.rows;
-      _options.cols = saved.cols;
-      _options.marginMm = saved.marginMm;
-      _options.gapMm = saved.gapMm;
-      _options.fit = saved.fit;
-      _options.scalePct = saved.scalePct;
-      _options.offsetPct = saved.offsetPct;
-      _options.sheetBorder = saved.sheetBorder;
-      // 页码范围/奇偶/逆序不跨文档继承
-      _options.pageRange = '';
-      _options.parity = 'all';
-      _options.reverse = false;
+      _options.applyLayoutFrom(saved);
     });
 
     // 手动添加的 IP 不再从磁盘恢复:进程结束后自然消失,不依赖退出回调。
@@ -329,25 +312,7 @@ class _HomePageState extends State<HomePage> {
 
   void _applyOptions(PrintOptions o) {
     setState(() {
-      _options.copies = o.copies;
-      _options.color = o.color;
-      _options.duplex = o.duplex;
-      _options.renderDpi = o.renderDpi;
-      _options.paper = o.paper;
-      _options.paperWmm = o.paperWmm;
-      _options.paperHmm = o.paperHmm;
-      _options.orientation = o.orientation;
-      _options.rows = o.rows;
-      _options.cols = o.cols;
-      _options.marginMm = o.marginMm;
-      _options.gapMm = o.gapMm;
-      _options.fit = o.fit;
-      _options.scalePct = o.scalePct;
-      _options.offsetPct = o.offsetPct;
-      _options.sheetBorder = o.sheetBorder;
-      _options.pageRange = '';
-      _options.parity = 'all';
-      _options.reverse = false;
+      _options.applyLayoutFrom(o);
     });
     AppStore.saveOptions(_options);
     _addLog('已保存默认打印设置');
@@ -372,6 +337,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     ShareHandler.onFiles = null;
+    _discoverySub?.cancel();
     _discovery.dispose();
     super.dispose();
   }

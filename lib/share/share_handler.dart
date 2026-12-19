@@ -5,21 +5,8 @@ import 'package:archive/archive.dart';
 import 'package:flutter/services.dart';
 import '../print/print_service.dart';
 
-/// 按扩展名判断可打印类型
-ContentType? typeByExtension(String path) {
-  final ext = path.split('.').last.toLowerCase();
-  if (const ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'heic']
-      .contains(ext)) {
-    return ContentType.photo;
-  }
-  if (ext == 'pdf') {
-    return ContentType.pdf;
-  }
-  if (const ['docx', 'xlsx', 'doc', 'xls'].contains(ext)) {
-    return ContentType.office;
-  }
-  return null;
-}
+/// 按扩展名判断可打印类型(复用 file_types.dart 统一规则)
+ContentType? typeByExtension(String path) => contentTypeOf(path);
 
 class SharedDocument {
   final String path;

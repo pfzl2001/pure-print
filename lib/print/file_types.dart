@@ -15,8 +15,7 @@ ContentType? contentTypeOf(String path) {
   final dot = name.lastIndexOf('.');
   if (dot < 0 || dot == name.length - 1) return null;
   final ext = name.substring(dot + 1).toLowerCase();
-  if (const ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'heic']
-      .contains(ext)) {
+  if (const ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'].contains(ext)) {
     return ContentType.photo;
   }
   if (ext == 'pdf') return ContentType.pdf;

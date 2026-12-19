@@ -66,13 +66,19 @@ class _PrintSettingsPageState extends State<PrintSettingsPage> {
       ..parity = 'all'
       ..reverse = false;
     _rangeController = TextEditingController();
-    _totalKb =
-        widget.filePaths.fold<int>(0, (sum, p) {
-          final f = File(p);
-          return sum + (f.existsSync() ? f.lengthSync() : 0);
-        }) ~/
-        1024;
+    _calcTotalSize();
     // 预览完全按需:进入页面不渲染任何东西,由用户点击「生成预览」触发
+  }
+
+  Future<void> _calcTotalSize() async {
+    var total = 0;
+    for (final p in widget.filePaths) {
+      try {
+        final f = File(p);
+        if (await f.exists()) total += await f.length();
+      } catch (_) {}
+    }
+    if (mounted) setState(() => _totalKb = total ~/ 1024);
   }
 
   @override
@@ -101,6 +107,7 @@ class _PrintSettingsPageState extends State<PrintSettingsPage> {
   void _markStale() {
     if (_preview.value.isEmpty && !_busy) return;
     _generation++;
+    _busy = false;
     _previewStale = true;
     _previewStatus.value = '设置已更改,请重新生成预览';
   }
